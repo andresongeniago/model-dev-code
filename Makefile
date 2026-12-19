@@ -5,7 +5,7 @@ MODEL_NAME ?= $(or $(NEW_MODEL_NAME),qa-arch-coder)
 GGUF_PATH ?= outputs/merged-$(MODEL_NAME)/$(MODEL_NAME)-q4_k_m.gguf
 
 .PHONY: help test data-github data-claude data-prepare \
-        docker-build-data docker-build-train docker-push \
+        docker-build-data docker-build-train docker-push deploy-docker-hub deploy-docker-hub-dryrun \
         deploy-runpod-template deploy-runpod-pod \
         runpod-list-gpus runpod-deploy-9am runpod-deploy-dryrun \
         runpod-status runpod-download runpod-terminate \
@@ -36,6 +36,12 @@ docker-build-train: ## Build da imagem GPU de treino/export (linux/amd64)
 
 docker-push: ## Build e push da imagem GPU para o registry
 	./scripts/build_and_push.sh --target train --push
+
+deploy-docker-hub-dryrun: ## Simula deploy publico no Docker Hub sem alterar nada
+	./deploy_docker_hub.sh --dry-run
+
+deploy-docker-hub: ## Publica imagem linux/amd64 publica no Docker Hub (GHA ou local)
+	./deploy_docker_hub.sh
 
 deploy-runpod-template: ## Cria/atualiza template no RunPod via API GraphQL
 	./scripts/deploy_runpod.sh create-template

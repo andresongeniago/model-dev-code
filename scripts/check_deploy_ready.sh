@@ -30,9 +30,11 @@ echo "=================================================================="
 
 echo ""
 echo "1) Configuracao .env e nomes de modelo:"
-if [ -f "${REPO_ROOT}/.env.example" ] && grep -Eq '(github_pat_|ghp_|sk-ant-|dckr_pat_|rpa_|hf_)[A-Za-z0-9_-]{8,}' "${REPO_ROOT}/.env.example"; then
-  fail "SEGURANCA: .env.example contem chaves/tokens reais! Mova-os para .env e limpe .env.example ANTES de dar git commit/push publico (e rotacione as chaves expostas)."
-fi
+for fname in ".env.example" "env.example"; do
+  if [ -f "${REPO_ROOT}/${fname}" ] && grep -Eq '(github_pat_|ghp_|sk-ant-|dckr_pat_|rpa_|hf_)[A-Za-z0-9_-]{8,}' "${REPO_ROOT}/${fname}"; then
+    fail "SEGURANCA: ${fname} contem chaves/tokens reais! Mova-os para .env e limpe ${fname} ANTES de dar git commit/push publico (ou use --clean-env-example)."
+  fi
+done
 if [ -f "${REPO_ROOT}/.env" ]; then
   load_project_env "$REPO_ROOT"
   ok ".env encontrado"
@@ -109,7 +111,15 @@ else
   warn "Pasta ainda nao e um repositorio git (necessario p/ GitHub Actions publicar no GHCR publico)"
 fi
 
-command -v gh >/dev/null 2>&1     && ok "gh CLI instalado"     || warn "gh CLI ausente"
+if command -v gh >/dev/null 2>&1; then
+  if env -u GITHUB_TOKEN -u GH_TOKEN gh auth status >/dev/null 2>&1; then
+    ok "gh CLI instalado e autenticado"
+  else
+    warn "gh CLI instalado, mas nao autenticado (rode: gh auth login -h github.com -p https -w)"
+  fi
+else
+  warn "gh CLI ausente"
+fi
 command -v docker >/dev/null 2>&1 && ok "docker CLI instalado" || warn "docker CLI ausente neste Mac (use GitHub Actions p/ build linux/amd64)"
 
 echo ""

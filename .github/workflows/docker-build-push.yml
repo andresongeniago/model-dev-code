@@ -23,6 +23,11 @@ on:
           - train
           - data
           - serve
+      docker_image:
+        description: "Nome da imagem no Docker Hub (padrao: vars.DOCKER_IMAGE ou nome do repo)"
+        required: false
+        default: ""
+        type: string
 
 env:
   REGISTRY: ghcr.io
@@ -44,8 +49,11 @@ jobs:
           TARGET="${{ github.event.inputs.target || 'train' }}"
           REPO_LOWER="$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')"
           REPO_NAME="$(echo '${{ github.event.repository.name }}' | tr '[:upper:]' '[:lower:]')"
+          DOCKER_IMAGE_RAW="${{ github.event.inputs.docker_image || vars.DOCKER_IMAGE || github.event.repository.name }}"
+          DOCKER_IMAGE_NAME="$(echo "${DOCKER_IMAGE_RAW}" | tr '[:upper:]' '[:lower:]')"
           echo "repo_lower=${REPO_LOWER}" >> "$GITHUB_OUTPUT"
           echo "repo_name=${REPO_NAME}" >> "$GITHUB_OUTPUT"
+          echo "docker_image_name=${DOCKER_IMAGE_NAME}" >> "$GITHUB_OUTPUT"
           case "$TARGET" in
             train)
               echo "dockerfile=Dockerfile" >> "$GITHUB_OUTPUT"
@@ -103,7 +111,7 @@ jobs:
         with:
           images: |
             ${{ env.REGISTRY }}/${{ steps.cfg.outputs.repo_lower }}${{ steps.cfg.outputs.suffix }}
-            ${{ steps.dhub.outputs.enabled == 'true' && format('docker.io/{0}/{1}{2}', steps.dhub.outputs.username_lower, steps.cfg.outputs.repo_name, steps.cfg.outputs.suffix) || '' }}
+            ${{ steps.dhub.outputs.enabled == 'true' && format('docker.io/{0}/{1}{2}', steps.dhub.outputs.username_lower, steps.cfg.outputs.docker_image_name, steps.cfg.outputs.suffix) || '' }}
           tags: |
             type=raw,value=latest
             type=sha,prefix=sha-
@@ -130,7 +138,7 @@ jobs:
           echo "=== Public Image Published ==="
           echo "GHCR   : ${PUBLIC_IMG}"
           if [ "${{ steps.dhub.outputs.enabled }}" = "true" ]; then
-            echo "Hub    : docker.io/${{ steps.dhub.outputs.username_lower }}/${{ steps.cfg.outputs.repo_name }}${{ steps.cfg.outputs.suffix }}:latest"
+            echo "Hub    : docker.io/${{ steps.dhub.outputs.username_lower }}/${{ steps.cfg.outputs.docker_image_name }}${{ steps.cfg.outputs.suffix }}:latest"
           fi
           echo "RunPod : ./deploy_runpod_14b_m2pro.sh --mode image --image ${PUBLIC_IMG} --auto-start"
           echo "Nota   : Em GitHub Packages, se o repo for publico, confirme Visibility = Public."
