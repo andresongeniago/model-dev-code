@@ -20,6 +20,7 @@ Uso:
 
 import argparse
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -105,25 +106,47 @@ def render_modelfile(gguf_filename: str, system_prompt: str, num_ctx: int = 3276
     )
 
 
+def resolve_export_work_dir(
+    work_dir_arg: str,
+    merged_dir: Path,
+    model_name: str,
+    export_gguf: bool,
+) -> Path:
+    """Resolve diretorio temporario de staging para shards BF16 e *-f16.gguf."""
+    if not export_gguf or not work_dir_arg or not work_dir_arg.strip():
+        return merged_dir
+    cleaned = work_dir_arg.strip()
+    if cleaned.lower() == "auto":
+        merged_dir.mkdir(parents=True, exist_ok=True)
+        tmp_free = shutil.disk_usage("/tmp").free
+        merged_free = shutil.disk_usage(merged_dir).free
+        if tmp_free > merged_free:
+            return Path("/tmp") / f"export-{model_name}"
+        return merged_dir
+    return Path(cleaned)
+
+
 def build_gguf_commands(
     merged_dir: Path | str,
     model_name: str,
     quant: str = "Q4_K_M",
     llama_cpp_dir: Path | str = "/opt/llama.cpp",
     python_executable: str | None = None,
+    work_dir: Path | str | None = None,
 ) -> tuple[list[str], list[str], Path, Path]:
     """Monta comandos de conversao HF->GGUF F16 e quantizacao com llama-quantize."""
-    merged_path = Path(merged_dir)
+    out_path = Path(merged_dir)
+    stage_path = Path(work_dir) if work_dir else out_path
     llama_dir = Path(llama_cpp_dir)
     py_bin = python_executable or sys.executable
     quant_lower = quant.lower()
-    f16_path = merged_path / f"{model_name}-f16.gguf"
-    quant_path = merged_path / f"{model_name}-{quant_lower}.gguf"
+    f16_path = stage_path / f"{model_name}-f16.gguf"
+    quant_path = out_path / f"{model_name}-{quant_lower}.gguf"
 
     convert_cmd = [
         py_bin,
         str(llama_dir / "convert_hf_to_gguf.py"),
-        str(merged_path),
+        str(stage_path),
         "--outfile",
         str(f16_path),
         "--outtype",
@@ -158,6 +181,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--quant", default="Q4_K_M", help="Tipo de quantizacao llama.cpp (ex.: Q4_K_M, Q5_K_M, Q6_K, Q8_0).")
     parser.add_argument("--llama-cpp-dir", default=os.getenv("LLAMA_CPP_DIR", "/opt/llama.cpp"), help="Caminho do repositorio/build llama.cpp.")
     parser.add_argument("--cleanup-f16", action="store_true", help="Remove o arquivo *-f16.gguf intermediario apos quantizar.")
+    parser.add_argument(
+        "--work-dir",
+        default="",
+        help="Diretorio temporario para salvar shards BF16 e *-f16.gguf durante --export-gguf ('auto' usa /tmp se tiver mais espaco livre).",
+    )
+    parser.add_argument(
+        "--cleanup-merged",
+        action="store_true",
+        help="Remove os shards .safetensors/.bin fundidos apos convert_hf_to_gguf.py (mantendo apenas o GGUF quantizado e Modelfile em --merged-dir).",
+    )
     parser.add_argument("--push-to-hub", default=None, help="Opcional: repo Hugging Face (ex.: usuario/qa-arch-coder-gguf).")
     parser.add_argument("--public-repo", action="store_true", help="Se usado com --push-to-hub, cria repositorio publico (padrao: privado).")
     return parser
@@ -201,6 +234,12 @@ def run_export(args: argparse.Namespace) -> None:
     hf_token = os.getenv("HF_TOKEN") or None
     merged_path = Path(args.merged_dir)
     merged_path.mkdir(parents=True, exist_ok=True)
+    stage_path = resolve_export_work_dir(args.work_dir, merged_path, args.model_name, args.export_gguf)
+    stage_path.mkdir(parents=True, exist_ok=True)
+
+    stage_free_gb = shutil.disk_usage(stage_path).free / (1024 ** 3)
+    merged_free_gb = shutil.disk_usage(merged_path).free / (1024 ** 3)
+    print(f"Espaco livre: stage={stage_path} ({stage_free_gb:.1f} GB) | saida={merged_path} ({merged_free_gb:.1f} GB)")
 
     dtype = _resolve_dtype(args.dtype, torch, args.merge_device)
     device_map = {"": "cpu"} if args.merge_device == "cpu" else "auto"
@@ -219,8 +258,8 @@ def run_export(args: argparse.Namespace) -> None:
     print("2/4 Aplicando merge do adaptador LoRA...")
     model = PeftModel.from_pretrained(base, args.adapter_dir)
     merged = model.merge_and_unload()
-    merged.save_pretrained(merged_path, safe_serialization=True)
-    tokenizer.save_pretrained(merged_path)
+    merged.save_pretrained(stage_path, safe_serialization=True)
+    tokenizer.save_pretrained(stage_path)
 
     print("3/4 Gerando Modelfile (Qwen2.5 ChatML + FIM + Tool Calling)...")
     gguf_filename = f"{args.model_name}-{args.quant.lower()}.gguf"
@@ -235,15 +274,30 @@ def run_export(args: argparse.Namespace) -> None:
         args.model_name,
         quant=args.quant,
         llama_cpp_dir=args.llama_cpp_dir,
+        work_dir=stage_path,
     )
 
     if args.export_gguf:
         print("4/4 Convertendo para GGUF e quantizando via llama.cpp...")
         subprocess.run(convert_cmd, check=True)
+        if args.cleanup_merged:
+            removed_count = 0
+            for pattern in ("*.safetensors", "*.bin"):
+                for shard in stage_path.glob(pattern):
+                    shard.unlink(missing_ok=True)
+                    removed_count += 1
+            idx_file = stage_path / "model.safetensors.index.json"
+            if idx_file.exists():
+                idx_file.unlink(missing_ok=True)
+                removed_count += 1
+            print(f"Shards fundidos removidos de {stage_path}: {removed_count} arquivo(s).")
         subprocess.run(quant_cmd, check=True)
         if args.cleanup_f16 and f16_path.exists():
             f16_path.unlink()
             print(f"Arquivo intermediario removido: {f16_path}")
+        if args.cleanup_merged and stage_path.resolve() != merged_path.resolve():
+            shutil.rmtree(stage_path, ignore_errors=True)
+            print(f"Diretorio temporario de staging removido: {stage_path}")
         print(f"GGUF quantizado pronto em: {quant_path}")
         if args.push_to_hub:
             _push_artifacts_to_hub(args.push_to_hub, [quant_path, modelfile_path], private=not args.public_repo)

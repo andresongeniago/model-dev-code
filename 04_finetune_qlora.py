@@ -28,6 +28,8 @@ import importlib.util
 import inspect
 import os
 import re
+import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -64,6 +66,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Implementacao de atencao.",
     )
     parser.add_argument("--report-to", default="none", help="Logger de metricas (ex.: none, tensorboard, wandb).")
+    parser.add_argument(
+        "--metrics-txt",
+        default="",
+        help="Caminho adicional para gravar o relatorio training_metrics.txt (alem de <output-dir>/training_metrics.txt).",
+    )
+    parser.add_argument(
+        "--eval-gen-samples",
+        type=int,
+        default=4,
+        help="Amostras do val.jsonl usadas na avaliacao de geracao pos-treino (0 desabilita).",
+    )
+    parser.add_argument(
+        "--disable-metrics",
+        action="store_true",
+        help="Desabilita calculo automatico de Acuracia/Precision/Recall/F1 e geracao de training_metrics.txt.",
+    )
     parser.add_argument("--seed", type=int, default=42, help="Semente reprodutivel.")
     return parser
 
@@ -245,6 +263,39 @@ def run_training(args: argparse.Namespace) -> None:
     sft_kwargs = build_sft_config_kwargs(SFTConfig, args, has_val=has_val, use_bf16=use_bf16)
     training_args = SFTConfig(**sft_kwargs)
 
+    # 5.1 Metricas ao vivo em TXT/JSON (VRAM-safe via Top-5 indices em preprocess_logits_for_metrics)
+    metrics_mod = None
+    txt_paths: list[Path] = []
+    json_path: Path | None = None
+    metrics_meta: dict[str, Any] = {}
+    trainer_kwargs: dict[str, Any] = {}
+    if not args.disable_metrics:
+        script_dir = str(Path(__file__).resolve().parent)
+        if script_dir not in sys.path:
+            sys.path.insert(0, script_dir)
+        import training_metrics as metrics_mod  # type: ignore[no-redef]
+
+        out_dir = Path(args.output_dir)
+        txt_paths = [out_dir / "training_metrics.txt"]
+        if args.metrics_txt:
+            txt_paths.append(Path(args.metrics_txt))
+        json_path = out_dir / "training_metrics.json"
+        metrics_meta = {
+            "model_name": out_dir.name,
+            "base_model": args.base_model,
+            "source": "04_finetune_qlora.py (live)",
+            "output_dir": str(out_dir),
+        }
+        callback = metrics_mod.create_metrics_callback(
+            txt_paths=txt_paths,
+            json_path=json_path,
+            metadata=metrics_meta,
+        )
+        trainer_kwargs["callbacks"] = [callback]
+        if has_val:
+            trainer_kwargs["compute_metrics"] = metrics_mod.compute_eval_metrics
+            trainer_kwargs["preprocess_logits_for_metrics"] = metrics_mod.preprocess_logits_for_metrics
+
     trainer = SFTTrainer(
         model=model,
         args=training_args,
@@ -252,20 +303,61 @@ def run_training(args: argparse.Namespace) -> None:
         eval_dataset=dataset["validation"] if has_val else None,
         peft_config=peft_config,
         processing_class=tokenizer,
+        **trainer_kwargs,
     )
 
     resume_ckpt = resolve_resume_checkpoint(args.resume_from_checkpoint, args.output_dir)
     if resume_ckpt:
         print(f"Retomando treino a partir de checkpoint: {resume_ckpt}")
 
+    train_start = time.monotonic()
     print(f"Iniciando fine-tuning QLoRA ({args.base_model})...")
     trainer.train(resume_from_checkpoint=resume_ckpt)
+    train_elapsed = round(time.monotonic() - train_start, 2)
 
     # 6. Salva o adaptador LoRA + tokenizer (leve para versionar ou baixar do RunPod)
     Path(args.output_dir).mkdir(parents=True, exist_ok=True)
     trainer.model.save_pretrained(args.output_dir)
     tokenizer.save_pretrained(args.output_dir)
     print(f"Treino finalizado! Adaptador salvo em: {args.output_dir}")
+
+    # 7. Avaliacao pos-treino de geracao e relatorio final consolidado (seguro contra erros)
+    if metrics_mod is not None and json_path is not None:
+        gen_metrics = None
+        if has_val and args.eval_gen_samples > 0:
+            try:
+                print(
+                    f"Executando avaliacao de geracao em ate {args.eval_gen_samples} amostra(s) de validacao..."
+                )
+                gen_metrics, _ = metrics_mod.evaluate_generation_on_model(
+                    trainer.model,
+                    tokenizer,
+                    args.val_file,
+                    max_samples=args.eval_gen_samples,
+                )
+            except Exception as exc:
+                print(
+                    f"[aviso] Avaliacao de geracao pos-treino falhou ({exc}); adaptador LoRA ja esta salvo."
+                )
+
+        try:
+            final_meta = dict(metrics_meta)
+            final_meta["runtime_seconds"] = train_elapsed
+            final_meta["stage"] = "final"
+            if torch.cuda.is_available():
+                final_meta["gpu_name"] = torch.cuda.get_device_name(0)
+                final_meta["peak_vram_gb"] = round(torch.cuda.max_memory_allocated() / (1024 ** 3), 2)
+            report = metrics_mod.build_metrics_report(
+                getattr(trainer.state, "log_history", []) or [],
+                generation_metrics=gen_metrics,
+                metadata=final_meta,
+            )
+            written = metrics_mod.write_metrics_report(report, txt_paths=txt_paths, json_path=json_path)
+            for p in written:
+                print(f"Relatorio de metricas salvo em: {p}")
+            print(f"Metricas JSON salvas em: {json_path}")
+        except Exception as exc:
+            print(f"[aviso] Falha ao gravar relatorio final de metricas ({exc}); adaptador LoRA ja esta salvo.")
 
 
 def main() -> None:

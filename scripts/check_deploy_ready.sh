@@ -42,6 +42,12 @@ if [ -f "${REPO_ROOT}/.env" ]; then
   ok "Modelo 32B (Mac mini M6 Pro): $(resolve_model_name "32b")"
   ok "DEPLOY_MODE                 : ${DEPLOY_MODE:-bootstrap}"
   ok "DOCKER_VISIBILITY           : ${DOCKER_VISIBILITY:-public}"
+  if [ -n "${RUNPOD_NETWORK_VOLUME_ID:-}" ]; then
+    ok "Network Volume persistente  : ${RUNPOD_NETWORK_VOLUME_ID} (${RUNPOD_NETWORK_VOLUME_NAME:-sem nome})"
+    ok "Pasta de saida no volume    : /workspace/${RUNPOD_STORAGE_SUBDIR:-finetune-artifacts}/<modelo>/"
+  else
+    warn "RUNPOD_NETWORK_VOLUME_ID vazio (usando volume efemero do Pod)"
+  fi
 else
   fail ".env ausente (rode: cp .env.example .env)"
 fi

@@ -89,6 +89,10 @@ PAYLOAD="$(
   MAX_SEQ_LEN="${MAX_SEQ_LEN:-4096}" \
   HF_TOKEN="${HF_TOKEN:-}" \
   HF_UPLOAD_REPO="${HF_UPLOAD_REPO:-}" \
+  NETWORK_VOLUME_ID="${RUNPOD_NETWORK_VOLUME_ID:-}" \
+  NETWORK_VOLUME_NAME="${RUNPOD_NETWORK_VOLUME_NAME:-}" \
+  DATA_CENTER_ID="${RUNPOD_DATA_CENTER_ID:-}" \
+  STORAGE_SUBDIR="${RUNPOD_STORAGE_SUBDIR:-finetune-artifacts}" \
   python3 - <<'PY'
 import json
 import os
@@ -102,7 +106,15 @@ env_list = [
     {"key": "QUANT_TYPE", "value": os.environ["QUANT_TYPE"]},
     {"key": "NUM_CTX", "value": os.environ["NUM_CTX"]},
     {"key": "MAX_SEQ_LEN", "value": os.environ["MAX_SEQ_LEN"]},
+    {"key": "RUNPOD_STORAGE_SUBDIR", "value": os.environ["STORAGE_SUBDIR"]},
 ]
+net_vol_id = os.environ.get("NETWORK_VOLUME_ID", "").strip()
+net_vol_name = os.environ.get("NETWORK_VOLUME_NAME", "").strip()
+dc_id = os.environ.get("DATA_CENTER_ID", "").strip()
+if net_vol_id:
+    env_list.append({"key": "RUNPOD_NETWORK_VOLUME_ID", "value": net_vol_id})
+if net_vol_name:
+    env_list.append({"key": "RUNPOD_NETWORK_VOLUME_NAME", "value": net_vol_name})
 if os.environ.get("HF_TOKEN"):
     env_list.append({"key": "HF_TOKEN", "value": os.environ["HF_TOKEN"]})
 if os.environ.get("HF_UPLOAD_REPO"):
@@ -123,7 +135,7 @@ if subcmd == "create-template":
             "name": os.environ["NAME"],
             "imageName": os.environ["FULL_IMAGE"],
             "containerDiskInGb": int(os.environ["CONTAINER_DISK_GB"]),
-            "volumeInGb": int(os.environ["VOLUME_GB"]),
+            "volumeInGb": 0 if net_vol_id else int(os.environ["VOLUME_GB"]),
             "volumeMountPath": "/workspace",
             "ports": "22/tcp,8888/http,8000/http",
             "startJupyter": True,
@@ -139,11 +151,15 @@ elif subcmd == "deploy-pod":
         "gpuCount": 1,
         "cloudType": "COMMUNITY" if is_spot else "SECURE",
         "containerDiskInGb": int(os.environ["CONTAINER_DISK_GB"]),
-        "volumeInGb": int(os.environ["VOLUME_GB"]),
+        "volumeInGb": 0 if net_vol_id else int(os.environ["VOLUME_GB"]),
         "volumeMountPath": "/workspace",
         "ports": "22/tcp,8888/http,8000/http",
         "env": env_list,
     }
+    if net_vol_id:
+        input_obj["networkVolumeId"] = net_vol_id
+    if dc_id:
+        input_obj["dataCenterId"] = dc_id
     if os.environ.get("TEMPLATE_ID"):
         input_obj["templateId"] = os.environ["TEMPLATE_ID"]
     else:
@@ -189,9 +205,20 @@ if [ -z "${RUNPOD_API_KEY:-}" ]; then
   exit 1
 fi
 
-curl -fsSL \
-  -X POST "https://api.runpod.io/graphql" \
+# Endpoint GraphQL do RunPod exige ?api_key=... na query string (Bearer e apenas na REST API v2)
+RAW_OUTPUT="$(curl -sS -w $'\n%{http_code}' \
+  -X POST "https://api.runpod.io/graphql?api_key=${RUNPOD_API_KEY}" \
   -H "Content-Type: application/json" \
-  -H "Authorization: Bearer ${RUNPOD_API_KEY}" \
-  -d "$PAYLOAD"
-echo
+  -d "$PAYLOAD")"
+HTTP_CODE="$(printf '%s\n' "$RAW_OUTPUT" | tail -n 1)"
+RESPONSE_BODY="$(printf '%s\n' "$RAW_OUTPUT" | sed '$d')"
+
+if [[ ! "$HTTP_CODE" =~ ^2[0-9][0-9]$ ]]; then
+  echo "Erro HTTP ${HTTP_CODE} na API RunPod." >&2
+  [ -n "$RESPONSE_BODY" ] && echo "Resposta: ${RESPONSE_BODY}" >&2
+  if [ "$HTTP_CODE" = "401" ] || [ "$HTTP_CODE" = "403" ]; then
+    echo "Dica: verifique se RUNPOD_API_KEY no .env esta valida e tem permissao Read/Write em RunPod -> Settings -> API Keys." >&2
+  fi
+  exit 1
+fi
+echo "$RESPONSE_BODY"

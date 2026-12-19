@@ -50,6 +50,7 @@ exec "${SCRIPT_DIR}/runpod_deploy.sh" deploy \
   --min-vcpu 16 \
   --volume-gb 250 \
   --container-disk-gb 100 \
+  --auto-fallback \
   --name "${RUNPOD_POD_NAME:-${RESOLVED_MODEL_NAME}-m6pro}" \
   --state-file "${SCRIPT_DIR}/.runpod_state_32b_m6pro.env" \
   "$@"

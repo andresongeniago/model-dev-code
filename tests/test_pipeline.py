@@ -28,6 +28,7 @@ mod03 = load_module("03_validate_and_split_dataset.py", "validate_split")
 mod04 = load_module("04_finetune_qlora.py", "finetune_qlora")
 mod05 = load_module("05_export_vllm_ollama.py", "export_vllm_ollama")
 mod06 = load_module("06_eval_metrics.py", "eval_metrics")
+mod_tm = load_module("training_metrics.py", "training_metrics")
 
 
 class TestExtractGithub(unittest.TestCase):
@@ -343,6 +344,45 @@ class TestExportVllmOllama(unittest.TestCase):
         self.assertEqual(args.base_model, "Qwen/Qwen2.5-Coder-14B-Instruct")
         self.assertEqual(args.merge_device, "cpu")
         self.assertEqual(args.num_ctx, 32768)
+        self.assertEqual(args.work_dir, "")
+        self.assertFalse(args.cleanup_merged)
+
+        args_custom = mod05.build_parser().parse_args(["--work-dir", "auto", "--cleanup-merged"])
+        self.assertEqual(args_custom.work_dir, "auto")
+        self.assertTrue(args_custom.cleanup_merged)
+
+    def test_build_gguf_commands_with_work_dir(self):
+        conv, quant, f16_p, q_p = mod05.build_gguf_commands(
+            "outputs/merged",
+            "qa-arch-coder",
+            quant="Q4_K_M",
+            llama_cpp_dir="/opt/llama.cpp",
+            python_executable="/usr/bin/python3",
+            work_dir="/tmp/stage",
+        )
+        self.assertEqual(conv[2], "/tmp/stage")
+        self.assertEqual(f16_p, Path("/tmp/stage/qa-arch-coder-f16.gguf"))
+        self.assertEqual(q_p, Path("outputs/merged/qa-arch-coder-q4_k_m.gguf"))
+        self.assertEqual(quant[1], "/tmp/stage/qa-arch-coder-f16.gguf")
+        self.assertEqual(quant[2], "outputs/merged/qa-arch-coder-q4_k_m.gguf")
+
+    def test_resolve_export_work_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            merged_dir = Path(tmp) / "merged"
+            self.assertEqual(
+                mod05.resolve_export_work_dir("auto", merged_dir, "demo", export_gguf=False),
+                merged_dir,
+            )
+            self.assertEqual(
+                mod05.resolve_export_work_dir("", merged_dir, "demo", export_gguf=True),
+                merged_dir,
+            )
+            self.assertEqual(
+                mod05.resolve_export_work_dir("/custom/stage", merged_dir, "demo", export_gguf=True),
+                Path("/custom/stage"),
+            )
+            auto_dir = mod05.resolve_export_work_dir("auto", merged_dir, "demo", export_gguf=True)
+            self.assertIn(auto_dir, (merged_dir, Path("/tmp/export-demo")))
 
 
 class TestEvalMetrics(unittest.TestCase):
@@ -400,6 +440,146 @@ class TestEvalMetrics(unittest.TestCase):
             self.assertIn("flash_attn=1", md_text)
             self.assertIn("kv_cache=q8_0", html_text)
             self.assertIn("Score Geral", html_text)
+
+
+class TestTrainingMetrics(unittest.TestCase):
+    def test_compute_weighted_prf_exact_ignoring_mask(self):
+        # Ignora -100; posicoes validas:
+        # true = [1, 1, 2, 2], pred = [1, 2, 2, 2]
+        # Classe 1: TP=1, FP=0, FN=1, sup=2 -> P=1.0, R=0.5, F1=2/3
+        # Classe 2: TP=2, FP=1, FN=0, sup=2 -> P=2/3, R=1.0, F1=0.8
+        # Acc = 3/4 = 0.75
+        # Weighted P = (1.0 + 2/3)/2 = 5/6
+        # Weighted R = (0.5 + 1.0)/2 = 0.75
+        # Weighted F1 = (2/3 + 0.8)/2 = 11/15
+        y_true = [-100, 1, 1, -100, 2, 2]
+        y_pred = [99, 1, 2, 88, 2, 2]
+        res = mod_tm.compute_weighted_prf(y_true, y_pred, ignore_index=-100)
+        self.assertEqual(res["evaluated_tokens"], 4.0)
+        self.assertAlmostEqual(res["accuracy"], 0.75, places=6)
+        self.assertAlmostEqual(res["precision"], 5.0 / 6.0, places=6)
+        self.assertAlmostEqual(res["recall"], 0.75, places=6)
+        self.assertAlmostEqual(res["f1_score"], 11.0 / 15.0, places=6)
+        self.assertAlmostEqual(res["macro_f1"], 11.0 / 15.0, places=6)
+
+    def test_compute_topk_accuracy(self):
+        y_true = [-100, 10, 20, 30]
+        topk = [[1, 2], [9, 10], [20, 5], [1, 2]]
+        # Validos: 10 (hit), 20 (hit), 30 (miss) -> 2/3
+        self.assertAlmostEqual(mod_tm.compute_topk_accuracy(y_true, topk, ignore_index=-100), 2.0 / 3.0, places=6)
+
+        # Tambem aceita 3D (B, T, K)
+        y_true_3d = [[-100, 10], [20, 30]]
+        topk_3d = [[[1, 2], [9, 10]], [[20, 5], [1, 2]]]
+        self.assertAlmostEqual(mod_tm.compute_topk_accuracy(y_true_3d, topk_3d, ignore_index=-100), 2.0 / 3.0, places=6)
+
+    def test_compute_generation_metrics(self):
+        ref = "```go\nfunc TestSum(t *testing.T) {\n\tt.Parallel()\n\tt.Run(\"ok\", func(t *testing.T) {})\n}\n```"
+        pairs = [
+            {"prediction": ref, "reference": ref, "language": "Go", "profile": "qa"},
+            {
+                "prediction": "```go\nfunc TestSum(t *testing.T) {\n",
+                "reference": ref,
+                "language": "Go",
+                "profile": "qa",
+            },
+        ]
+        res = mod_tm.compute_generation_metrics(pairs)
+        self.assertEqual(res["num_samples"], 2.0)
+        self.assertGreater(res["gen_f1"], 0.5)
+        self.assertGreater(res["code_ident_f1"], 0.5)
+        self.assertAlmostEqual(res["code_structure_accuracy"], 0.5, places=6)
+        self.assertEqual(res["repetition_rate"], 0.0)
+
+    def test_from_trainer_state_and_from_predictions_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            state_file = tmp_path / "trainer_state.json"
+            state_data = {
+                "log_history": [
+                    {"step": 10, "epoch": 0.5, "loss": 1.4, "grad_norm": 1.2, "learning_rate": 1.5e-4},
+                    {
+                        "step": 20,
+                        "epoch": 1.0,
+                        "eval_loss": 1.1,
+                        "eval_accuracy": 0.72,
+                        "eval_top5_accuracy": 0.91,
+                        "eval_precision": 0.70,
+                        "eval_recall": 0.72,
+                        "eval_f1": 0.71,
+                        "eval_macro_f1": 0.65,
+                    },
+                ]
+            }
+            state_file.write_text(json.dumps(state_data), encoding="utf-8")
+
+            out_txt = tmp_path / "training_metrics.txt"
+            out_json = tmp_path / "training_metrics.json"
+            args_state = mod_tm.build_parser().parse_args(
+                [
+                    "from-trainer-state",
+                    "--state-file", str(state_file),
+                    "--out-txt", str(out_txt),
+                    "--out-json", str(out_json),
+                    "--model-name", "salah-gen-dev-14b",
+                ]
+            )
+            mod_tm.cmd_from_trainer_state(args_state)
+
+            txt = out_txt.read_text(encoding="utf-8")
+            jdata = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertIn("Acuracia", txt)
+            self.assertIn("Precision", txt)
+            self.assertIn("Recall", txt)
+            self.assertIn("F1-Score", txt)
+            self.assertIn("Perplexity", txt)
+            self.assertIn("DIAGNOSTICO AUTOMATICO", txt)
+            self.assertIn("[OK]", txt)
+            self.assertAlmostEqual(jdata["summary"]["eval_f1"], 0.71, places=4)
+
+            pred_file = tmp_path / "predictions.jsonl"
+            pred_rows = [
+                {
+                    "y_true": [-100, 1, 2, 2],
+                    "y_pred": [0, 1, 2, 1],
+                    "topk_preds": [[0, 1], [1, 2], [2, 3], [1, 2]],
+                    "prediction": "```java\n@Test void ok() { assertEquals(1, 1); }\n```",
+                    "reference": "```java\n@Test void ok() { assertEquals(1, 1); }\n```",
+                    "language": "Java",
+                    "profile": "qa",
+                }
+            ]
+            pred_file.write_text("\n".join(json.dumps(r) for r in pred_rows) + "\n", encoding="utf-8")
+            pred_txt = tmp_path / "pred_metrics.txt"
+            pred_json = tmp_path / "pred_metrics.json"
+            args_pred = mod_tm.build_parser().parse_args(
+                [
+                    "from-predictions",
+                    "--input", str(pred_file),
+                    "--out-txt", str(pred_txt),
+                    "--out-json", str(pred_json),
+                    "--model-name", "pred-test",
+                ]
+            )
+            mod_tm.cmd_from_predictions(args_pred)
+            ptxt = pred_txt.read_text(encoding="utf-8")
+            self.assertIn("Acuracia (Top-1)", ptxt)
+            self.assertIn("Acuracia (Top-5)      : 100.00%", ptxt)
+            self.assertIn("F1-Score (Weighted)", ptxt)
+            self.assertIn("METRICAS DE GERACAO DE CODIGO", ptxt)
+
+    def test_finetune_parser_metrics_flags(self):
+        args = mod04.build_parser().parse_args(
+            ["--metrics-txt", "logs/m.txt", "--eval-gen-samples", "6", "--disable-metrics"]
+        )
+        self.assertEqual(args.metrics_txt, "logs/m.txt")
+        self.assertEqual(args.eval_gen_samples, 6)
+        self.assertTrue(args.disable_metrics)
+
+        defaults = mod04.build_parser().parse_args([])
+        self.assertEqual(defaults.metrics_txt, "")
+        self.assertEqual(defaults.eval_gen_samples, 4)
+        self.assertFalse(defaults.disable_metrics)
 
 
 if __name__ == "__main__":

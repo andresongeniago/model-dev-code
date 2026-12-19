@@ -18,6 +18,8 @@ Uso:
   $0 eval [opcoes]
   $0 sweep [opcoes]
   $0 compare [--dir outputs/metrics] [--files f1.json f2.json ...] [--open]
+  $0 train-report --state-file <trainer_state.json> [--out-txt <path>] [--out-json <path>] [--model-name <nome>]
+  $0 from-predictions --input <predictions.jsonl> [--out-txt <path>] [--out-json <path>] [--model-name <nome>]
 
 Exemplos:
   $0 dataset
@@ -221,6 +223,14 @@ case "$SUBCMD" in
     if [ "$OPEN_HTML" = true ] && command -v open >/dev/null 2>&1; then
       open "${OUT_DIR}/comparison.html"
     fi
+    ;;
+
+  train-report)
+    python3 "${SCRIPT_DIR}/training_metrics.py" from-trainer-state "$@"
+    ;;
+
+  from-predictions)
+    python3 "${SCRIPT_DIR}/training_metrics.py" from-predictions "$@"
     ;;
 
   *)

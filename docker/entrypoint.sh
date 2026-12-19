@@ -19,8 +19,11 @@ BATCH_SIZE="${BATCH_SIZE:-2}"
 GRAD_ACCUM="${GRAD_ACCUM:-4}"
 TRAIN_FILE="${TRAIN_FILE:-/workspace/data/processed/train.jsonl}"
 VAL_FILE="${VAL_FILE:-/workspace/data/processed/val.jsonl}"
-ADAPTER_DIR="${ADAPTER_DIR:-/workspace/outputs/lora-${MODEL_NAME}}"
-MERGED_DIR="${MERGED_DIR:-/workspace/outputs/merged-${MODEL_NAME}}"
+STORAGE_SUBDIR="${RUNPOD_STORAGE_SUBDIR:-finetune-artifacts}"
+RUN_ROOT="/workspace/${STORAGE_SUBDIR}/${MODEL_NAME}"
+ADAPTER_DIR="${ADAPTER_DIR:-${RUN_ROOT}/lora}"
+MERGED_DIR="${MERGED_DIR:-${RUN_ROOT}/merged}"
+mkdir -p "${RUN_ROOT}/lora" "${RUN_ROOT}/merged" "${RUN_ROOT}/logs" "${RUN_ROOT}/dataset"
 
 run_validate() {
   local inputs=("/app/data/dataset_sample.jsonl")
@@ -45,6 +48,7 @@ run_train() {
     --batch-size "$BATCH_SIZE" \
     --grad-accum "$GRAD_ACCUM" \
     --max-seq-len "$MAX_SEQ_LEN" \
+    --metrics-txt "${RUN_ROOT}/logs/training_metrics.txt" \
     --resume-from-checkpoint auto
 }
 
@@ -61,8 +65,10 @@ run_export() {
     --num-ctx "$NUM_CTX" \
     --quant "$QUANT_TYPE" \
     --export-gguf \
+    --work-dir auto \
+    --cleanup-merged \
     --cleanup-f16 \
-    "${extra_args[@]}"
+    ${extra_args[@]+"${extra_args[@]}"}
 }
 
 case "$RUN_MODE" in

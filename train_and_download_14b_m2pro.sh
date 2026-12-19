@@ -23,6 +23,8 @@ QUANT_TYPE="${QUANT_TYPE:-Q4_K_M}"
 NUM_CTX="${NUM_CTX:-32768}"
 MAX_SEQ_LEN="${MAX_SEQ_LEN:-4096}"
 MODE="bootstrap"
+GPU_ARG=""
+CLOUD_TYPE_ARG=""
 HF_UPLOAD="${HF_UPLOAD_REPO:-}"
 SSH_KEY=""
 POD_ID=""
@@ -45,6 +47,8 @@ Opcoes:
   --hf-upload <user/repo>  Envia GGUF ao Hugging Face ao final do treino
   --ssh-key <path>       Chave privada SSH (ex.: ~/.ssh/id_ed25519)
   --mode <bootstrap|image> Modo do container no RunPod (padrao: bootstrap)
+  --gpu <gpuTypeId>      Forca uma GPU especifica (desativa fallback automatico)
+  --cloud-type <TYPE>    SECURE, COMMUNITY ou ALL
   --yes                  Nao pausa pedindo [Enter] entre passos
   --auto-terminate       No passo 4 (--yes), encerra o Pod automaticamente apos download
   --dry-run              Simula todos os passos sem gastar creditos nem gravar arquivos
@@ -75,6 +79,8 @@ while [ "$#" -gt 0 ]; do
     --hf-upload) HF_UPLOAD="$2"; shift 2 ;;
     --ssh-key) SSH_KEY="$2"; shift 2 ;;
     --mode) MODE="$2"; shift 2 ;;
+    --gpu) GPU_ARG="$2"; shift 2 ;;
+    --cloud-type) CLOUD_TYPE_ARG="$2"; shift 2 ;;
     --yes) AUTO_YES=true; shift ;;
     --auto-terminate) AUTO_TERMINATE=true; shift ;;
     --dry-run) DRY_RUN=true; shift ;;
@@ -83,15 +89,20 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+# Helper compativel com Bash 3.2 do macOS (evita `source <(...)`)
+read_state_var() {
+  local file="$1"
+  local key="$2"
+  [ -f "$file" ] || return 0
+  awk -F= -v k="$key" '$1 == k { v = substr($0, index($0, "=") + 1); gsub(/^"|"$/, "", v); print v; exit }' "$file"
+}
+
 # Carrega estado salvo (POD_ID) se existir e nao foi passado explicitamente
 if [ -f "$STATE_FILE" ]; then
-  SAVED_POD_ID=""
-  SAVED_MODEL_NAME=""
-  SAVED_QUANT_TYPE=""
-  # shellcheck disable=SC1090
-  source <(grep -E '^(POD_ID|MODEL_NAME|QUANT_TYPE)=' "$STATE_FILE" | sed 's/^/SAVED_/')
-  [ -z "$POD_ID" ] && [ -n "${SAVED_POD_ID:-}" ] && POD_ID="$SAVED_POD_ID"
-  if [ -z "$CLI_MODEL_NAME" ] && [ -z "${NEW_MODEL_NAME_14B-}" ] && [ -z "${NEW_MODEL_NAME-}" ] && [ -n "${SAVED_MODEL_NAME:-}" ]; then
+  SAVED_POD_ID="$(read_state_var "$STATE_FILE" POD_ID)"
+  SAVED_MODEL_NAME="$(read_state_var "$STATE_FILE" MODEL_NAME)"
+  [ -z "$POD_ID" ] && [ -n "$SAVED_POD_ID" ] && POD_ID="$SAVED_POD_ID"
+  if [ -z "$CLI_MODEL_NAME" ] && [ -z "${NEW_MODEL_NAME_14B-}" ] && [ -z "${NEW_MODEL_NAME-}" ] && [ -n "$SAVED_MODEL_NAME" ]; then
     MODEL_NAME="$SAVED_MODEL_NAME"
   fi
 fi
@@ -171,6 +182,8 @@ step_2_deploy() {
   pause_if_needed "Confirmar criacao do Pod pago (~\$0.79-\$1.09/h) no RunPod? [Enter] p/ continuar, Ctrl+C p/ abortar: "
 
   local args=(--wait --mode "$MODE" --model-name "$MODEL_NAME" --quant "$QUANT_TYPE")
+  [ -n "$GPU_ARG" ] && args+=(--gpu "$GPU_ARG")
+  [ -n "$CLOUD_TYPE_ARG" ] && args+=(--cloud-type "$CLOUD_TYPE_ARG")
   [ -n "$HF_UPLOAD" ] && args+=(--hf-upload "$HF_UPLOAD")
   [ -n "$SSH_KEY" ] && args+=(--ssh-key "$SSH_KEY")
   [ "$DRY_RUN" = true ] && args+=(--dry-run)
@@ -178,8 +191,7 @@ step_2_deploy() {
   "${DEPLOY_SCRIPT}" "${args[@]}"
 
   if [ "$DRY_RUN" = false ] && [ -f "$STATE_FILE" ]; then
-    # shellcheck disable=SC1090
-    source <(grep -E '^POD_ID=' "$STATE_FILE")
+    POD_ID="$(read_state_var "$STATE_FILE" POD_ID)"
     echo "[OK] POD_ID ativo: ${POD_ID}"
   fi
 }
@@ -209,7 +221,7 @@ step_3_train() {
   if [ "$AUTO_YES" = false ]; then
     read -r -p "Deseja acompanhar os logs agora? (s/N) " ans || true
     if [[ "${ans:-N}" =~ ^[sSyY]$ ]]; then
-      "${SCRIPT_DIR}/runpod_deploy.sh" logs --pod-id "$POD_ID" "${key_args[@]}" || true
+      "${SCRIPT_DIR}/runpod_deploy.sh" logs --pod-id "$POD_ID" ${key_args[@]+"${key_args[@]}"} || true
     fi
   fi
 }

@@ -46,10 +46,11 @@ exec "${SCRIPT_DIR}/runpod_deploy.sh" deploy \
   --model-name "$RESOLVED_MODEL_NAME" \
   --quant "${QUANT_TYPE:-Q4_K_M}" \
   --lr "${LR:-1.5e-4}" \
-  --min-ram 64 \
+  --min-ram 48 \
   --min-vcpu 8 \
   --volume-gb 150 \
   --container-disk-gb 80 \
+  --auto-fallback \
   --name "${RUNPOD_POD_NAME:-${RESOLVED_MODEL_NAME}-m2pro}" \
   --state-file "${SCRIPT_DIR}/.runpod_state_14b_m2pro.env" \
   "$@"

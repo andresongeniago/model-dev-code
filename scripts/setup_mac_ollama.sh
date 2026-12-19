@@ -160,7 +160,7 @@ if [ -z "$GGUF_PATH" ] && [ -n "$HF_REPO" ] && [ -n "$HF_FILE" ]; then
       AUTH_ARGS=(-H "Authorization: Bearer ${HF_TOKEN}")
     fi
     GGUF_PATH="outputs/downloaded/${HF_FILE}"
-    curl -fsSL "${AUTH_ARGS[@]}" \
+    curl -fsSL ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} \
       "https://huggingface.co/${HF_REPO}/resolve/main/${HF_FILE}" \
       -o "$GGUF_PATH"
   fi

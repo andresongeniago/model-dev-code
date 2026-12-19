@@ -31,10 +31,12 @@ usage() {
   cat <<EOF
 Uso:
   $0 list-gpus
+  $0 list-volumes
   $0 deploy [opcoes]
   $0 status <POD_ID>
   $0 sync (--pod-id <ID> | --ssh-host <IP> --ssh-port <PORT>) [--ssh-key <PATH>]
   $0 start-remote (--pod-id <ID> | --ssh-host <IP> --ssh-port <PORT>) [--ssh-key <PATH>]
+  $0 export-remote (--pod-id <ID> | --ssh-host <IP> --ssh-port <PORT>) [--ssh-key <PATH>]
   $0 logs (--pod-id <ID> | --ssh-host <IP> --ssh-port <PORT>) [--ssh-key <PATH>]
   $0 download (--pod-id <ID> | --ssh-host <IP> --ssh-port <PORT>) [--model-name NAME] [--quant Q4_K_M] [--dest outputs/downloaded] [--ssh-key <PATH>]
   $0 stop <POD_ID> [--dry-run]
@@ -51,7 +53,9 @@ Opcoes de 'deploy':
   --mode <bootstrap|image>   bootstrap (padrao, sem Docker local) ou image (imagem propria GHCR)
   --image <ref>              Imagem Docker customizada (implica --mode image)
   --spot                     Usa Cloud Community/Interruptable (mais barato, com risco de preempcao)
-  --gpu <gpuTypeId>          Sobrescreve o gpuTypeId do preset
+  --cloud-type <TYPE>        SECURE, COMMUNITY ou ALL (padrao: SECURE ou COMMUNITY se --spot)
+  --auto-fallback            Se der SUPPLY_CONSTRAINT, tenta GPUs alternativas automaticamente
+  --gpu <gpuTypeId>          Sobrescreve o gpuTypeId do preset (desativa fallback automatico)
   --name <pod_name>          Nome do Pod (padrao: qa-arch-coder-trainer)
   --base-model <hf_id>       Modelo base (padrao: do preset ou Qwen/Qwen2.5-Coder-14B-Instruct)
   --model-name <name>        Nome do modelo final (padrao: do preset ou qa-arch-coder)
@@ -63,7 +67,10 @@ Opcoes de 'deploy':
   --grad-accum <N>           Acumulo de gradiente
   --min-ram <GB>             RAM minima do host no RunPod
   --min-vcpu <N>             vCPUs minimos do host no RunPod
-  --volume-gb <GB>           Tamanho do volume persistente (/workspace)
+  --volume-gb <GB>           Tamanho do volume de Pod comum (ignorado se usar Network Volume)
+  --network-volume-id <ID>   ID do Network Volume persistente (padrao: RUNPOD_NETWORK_VOLUME_ID do .env)
+  --data-center <DC>         dataCenterId do Network Volume (auto-detectado se vazio)
+  --storage-subdir <DIR>     Subpasta dentro de /workspace (padrao: finetune-artifacts)
   --container-disk-gb <GB>   Tamanho do container disk
   --state-file <path>        Salva POD_ID e parametros apos deploy real (nao grava em --dry-run)
   --hf-upload <user/repo>    Upload automatico do GGUF ao Hugging Face ao terminar
@@ -84,19 +91,41 @@ require_api_key() {
 runpod_graphql() {
   local payload="$1"
   require_api_key
-  local response
-  response="$(curl -fsSL \
-    -X POST "${RUNPOD_GRAPHQL_URL}" \
+  local raw_output http_code response
+  # Endpoint GraphQL do RunPod exige ?api_key=... na query string (Bearer e apenas na REST API v2)
+  raw_output="$(curl -sS -w $'\n%{http_code}' \
+    -X POST "${RUNPOD_GRAPHQL_URL}?api_key=${RUNPOD_API_KEY}" \
     -H "Content-Type: application/json" \
-    -H "Authorization: Bearer ${RUNPOD_API_KEY}" \
     -d "${payload}")"
+
+  http_code="$(printf '%s\n' "$raw_output" | tail -n 1)"
+  response="$(printf '%s\n' "$raw_output" | sed '$d')"
+
+  if [[ ! "$http_code" =~ ^2[0-9][0-9]$ ]]; then
+    echo "Erro HTTP ${http_code} na API RunPod." >&2
+    if [ -n "$response" ]; then
+      echo "Resposta: ${response}" >&2
+    fi
+    if [ "$http_code" = "401" ] || [ "$http_code" = "403" ]; then
+      echo "Dica: verifique se RUNPOD_API_KEY no .env esta valida, nao expirou e possui permissao Read/Write em RunPod -> Settings -> API Keys." >&2
+    fi
+    exit 1
+  fi
 
   RESPONSE_JSON="$response" python3 - <<'PY'
 import json
 import os
 import sys
 
-data = json.loads(os.environ["RESPONSE_JSON"])
+raw = os.environ.get("RESPONSE_JSON", "").strip()
+if not raw:
+    sys.stderr.write("Erro: API RunPod retornou corpo vazio.\n")
+    sys.exit(1)
+try:
+    data = json.loads(raw)
+except json.JSONDecodeError as exc:
+    sys.stderr.write(f"Erro: resposta invalida (nao-JSON) da API RunPod ({exc}): {raw[:200]}\n")
+    sys.exit(1)
 if data.get("errors"):
     sys.stderr.write("Erro da API RunPod:\n" + json.dumps(data["errors"], indent=2, ensure_ascii=False) + "\n")
     sys.exit(1)
@@ -207,11 +236,47 @@ for g in filtered:
 PY
 }
 
+cmd_list_volumes() {
+  local payload='{"query":"query { myself { networkVolumes { id name size dataCenterId } } }"}'
+  local resp
+  resp="$(runpod_graphql "$payload")"
+  RESP_JSON="$resp" python3 - <<'PY'
+import json, os
+
+vols = ((json.loads(os.environ["RESP_JSON"]).get("data") or {}).get("myself") or {}).get("networkVolumes") or []
+if not vols:
+    print("Nenhum Network Volume encontrado nesta conta.")
+    raise SystemExit(0)
+print(f"{'VOLUME ID':<28} {'NAME':<30} {'SIZE':>7} {'DATA CENTER':<14}")
+print("-" * 82)
+for v in vols:
+    print(f"{v.get('id',''):<28} {v.get('name',''):<30} {str(v.get('size',''))+'GB':>7} {v.get('dataCenterId',''):<14}")
+PY
+}
+
+resolve_network_volume_dc() {
+  local vol_id="$1"
+  local payload='{"query":"query { myself { networkVolumes { id name dataCenterId } } }"}'
+  local resp
+  resp="$(runpod_graphql "$payload")"
+  RESP_JSON="$resp" VOL_ID="$vol_id" python3 - <<'PY'
+import json, os
+vol_id = os.environ["VOL_ID"]
+vols = ((json.loads(os.environ["RESP_JSON"]).get("data") or {}).get("myself") or {}).get("networkVolumes") or []
+for v in vols:
+    if v.get("id") == vol_id and v.get("dataCenterId"):
+        print(v["dataCenterId"])
+        break
+PY
+}
+
 cmd_deploy() {
   local preset="fast-9am"
   local mode="${DEPLOY_MODE:-bootstrap}"
   local custom_image=""
   local spot=false
+  local cloud_type_override=""
+  local auto_fallback=false
   local gpu_override=""
   local name=""
   local base_model=""
@@ -227,6 +292,10 @@ cmd_deploy() {
   local min_vcpu_override=""
   local volume_gb_override=""
   local container_disk_gb_override=""
+  local network_volume_id="${RUNPOD_NETWORK_VOLUME_ID:-}"
+  local network_volume_name="${RUNPOD_NETWORK_VOLUME_NAME:-}"
+  local data_center_id="${RUNPOD_DATA_CENTER_ID:-}"
+  local storage_subdir="${RUNPOD_STORAGE_SUBDIR:-finetune-artifacts}"
   local state_file=""
   local hf_upload="${HF_UPLOAD_REPO:-}"
   local wait_flag=false
@@ -240,6 +309,8 @@ cmd_deploy() {
       --mode) mode="$2"; shift 2 ;;
       --image) custom_image="$2"; mode="image"; shift 2 ;;
       --spot) spot=true; shift ;;
+      --cloud-type) cloud_type_override="$2"; shift 2 ;;
+      --auto-fallback) auto_fallback=true; shift ;;
       --gpu) gpu_override="$2"; shift 2 ;;
       --name) name="$2"; shift 2 ;;
       --base-model) base_model="$2"; shift 2 ;;
@@ -253,6 +324,9 @@ cmd_deploy() {
       --min-ram) min_ram_override="$2"; shift 2 ;;
       --min-vcpu) min_vcpu_override="$2"; shift 2 ;;
       --volume-gb) volume_gb_override="$2"; shift 2 ;;
+      --network-volume-id) network_volume_id="$2"; shift 2 ;;
+      --data-center) data_center_id="$2"; shift 2 ;;
+      --storage-subdir) storage_subdir="$2"; shift 2 ;;
       --container-disk-gb) container_disk_gb_override="$2"; shift 2 ;;
       --state-file) state_file="$2"; shift 2 ;;
       --hf-upload) hf_upload="$2"; shift 2 ;;
@@ -274,7 +348,7 @@ cmd_deploy() {
       batch_size=2
       grad_accum=4
       lr_val="1.5e-4"
-      min_ram=64
+      min_ram=48
       min_vcpu=8
       volume_gb=150
       container_disk_gb=80
@@ -359,15 +433,53 @@ cmd_deploy() {
       ;;
   esac
 
-  local payload
-  payload="$(
+  # Auto-descobre dataCenterId do Network Volume durante deploy real (exigido pelo RunPod)
+  if [ "$dry_run" = false ] && [ -n "$network_volume_id" ] && [ -z "$data_center_id" ]; then
+    local detected_dc
+    detected_dc="$(resolve_network_volume_dc "$network_volume_id" || true)"
+    if [ -n "$detected_dc" ]; then
+      data_center_id="$detected_dc"
+      echo "Data center detectado para Network Volume ${network_volume_id}: ${data_center_id}"
+    else
+      echo "[aviso] Nao foi possivel detectar dataCenterId para ${network_volume_id}. Se falhar, defina RUNPOD_DATA_CENTER_ID no .env." >&2
+    fi
+  fi
+
+  local effective_cloud_type
+  if [ -n "$cloud_type_override" ]; then
+    effective_cloud_type="$(printf '%s' "$cloud_type_override" | tr '[:lower:]' '[:upper:]')"
+  elif [ "$spot" = true ]; then
+    effective_cloud_type="COMMUNITY"
+  else
+    effective_cloud_type="SECURE"
+  fi
+
+  local gpu_candidates=("$gpu_type")
+  if [ "$auto_fallback" = true ] && [ -z "$gpu_override" ]; then
+    case "$preset" in
+      fast-9am|turbo-a100|budget-4090)
+        gpu_candidates=("NVIDIA L40S" "NVIDIA L40" "NVIDIA RTX 6000 Ada Generation" "NVIDIA A40" "NVIDIA RTX A6000" "NVIDIA A100 80GB PCIe")
+        ;;
+      32b-a100)
+        gpu_candidates=("NVIDIA A100 80GB PCIe" "NVIDIA A100-SXM4-80GB" "NVIDIA H100 PCIe" "NVIDIA H100 80GB HBM3")
+        ;;
+    esac
+  fi
+
+  build_deploy_payload() {
+    local target_gpu="$1"
     NAME="$name" \
     IMAGE_NAME="$image_name" \
-    GPU_TYPE="$gpu_type" \
+    GPU_TYPE="$target_gpu" \
     SPOT="$spot" \
+    CLOUD_TYPE="$effective_cloud_type" \
     MIN_RAM="$min_ram" \
     MIN_VCPU="$min_vcpu" \
     VOLUME_GB="$volume_gb" \
+    NETWORK_VOLUME_ID="$network_volume_id" \
+    NETWORK_VOLUME_NAME="$network_volume_name" \
+    DATA_CENTER_ID="$data_center_id" \
+    STORAGE_SUBDIR="$storage_subdir" \
     CONTAINER_DISK_GB="$container_disk_gb" \
     BASE_MODEL="$base_model" \
     MODEL_NAME="$model_name" \
@@ -397,9 +509,17 @@ env_list = [
     {"key": "BATCH_SIZE", "value": os.environ["BATCH_SIZE"]},
     {"key": "GRAD_ACCUM", "value": os.environ["GRAD_ACCUM"]},
     {"key": "LR", "value": os.environ["LR_VAL"]},
+    {"key": "RUNPOD_STORAGE_SUBDIR", "value": os.environ["STORAGE_SUBDIR"]},
     {"key": "HF_HOME", "value": "/workspace/.cache/huggingface"},
     {"key": "LLAMA_CPP_DIR", "value": "/opt/llama.cpp"},
 ]
+net_vol_id = os.environ.get("NETWORK_VOLUME_ID", "").strip()
+net_vol_name = os.environ.get("NETWORK_VOLUME_NAME", "").strip()
+dc_id = os.environ.get("DATA_CENTER_ID", "").strip()
+if net_vol_id:
+    env_list.append({"key": "RUNPOD_NETWORK_VOLUME_ID", "value": net_vol_id})
+if net_vol_name:
+    env_list.append({"key": "RUNPOD_NETWORK_VOLUME_NAME", "value": net_vol_name})
 if os.environ.get("HF_TOKEN"):
     env_list.append({"key": "HF_TOKEN", "value": os.environ["HF_TOKEN"]})
 if os.environ.get("HF_UPLOAD_REPO"):
@@ -409,18 +529,22 @@ input_obj = {
     "name": os.environ["NAME"],
     "gpuTypeId": os.environ["GPU_TYPE"],
     "gpuCount": 1,
-    "cloudType": "COMMUNITY" if is_spot else "SECURE",
+    "cloudType": os.environ["CLOUD_TYPE"],
     "imageName": os.environ["IMAGE_NAME"],
     "minMemoryInGb": int(os.environ["MIN_RAM"]),
     "minVcpuCount": int(os.environ["MIN_VCPU"]),
     "containerDiskInGb": int(os.environ["CONTAINER_DISK_GB"]),
-    "volumeInGb": int(os.environ["VOLUME_GB"]),
+    "volumeInGb": 0 if net_vol_id else int(os.environ["VOLUME_GB"]),
     "volumeMountPath": "/workspace",
     "ports": "22/tcp,8888/http,8000/http",
     "startSsh": True,
     "startJupyter": True,
     "env": env_list,
 }
+if net_vol_id:
+    input_obj["networkVolumeId"] = net_vol_id
+if dc_id:
+    input_obj["dataCenterId"] = dc_id
 
 if is_spot:
     query = """
@@ -448,13 +572,25 @@ else:
 
 print(json.dumps({"query": query.strip(), "variables": {"input": input_obj}}, indent=2))
 PY
-)"
+  }
+
+  local payload
+  payload="$(build_deploy_payload "$gpu_type")"
 
   if [ "$dry_run" = true ]; then
     echo "=== DRY RUN: Configuracao do Pod RunPod ==="
     echo "Preset       : ${preset} (${mode})"
-    echo "GPU          : ${gpu_type} (spot=${spot})"
-    echo "Hardware min : ${min_ram} GB RAM | ${min_vcpu} vCPUs | ${volume_gb} GB volume | ${container_disk_gb} GB disk"
+    echo "GPU          : ${gpu_type} (cloud=${effective_cloud_type}, spot=${spot}, auto_fallback=${auto_fallback})"
+    if [ "$auto_fallback" = true ] && [ -z "$gpu_override" ]; then
+      echo "Fallback GPUs: ${gpu_candidates[*]}"
+    fi
+    echo "Hardware min : ${min_ram} GB RAM | ${min_vcpu} vCPUs | ${container_disk_gb} GB container disk"
+    if [ -n "$network_volume_id" ]; then
+      echo "Net Volume   : ${network_volume_id} (${network_volume_name:-sem nome}) montado em /workspace (dc=${data_center_id:-auto})"
+    else
+      echo "Pod Volume   : ${volume_gb} GB (efemero ao encerrar)"
+    fi
+    echo "Pasta saida  : /workspace/${storage_subdir}/${model_name}/{lora,merged,logs,dataset}"
     echo "Imagem       : ${image_name}"
     echo "Modelo       : ${base_model} -> ${model_name} (${quant_type}, ctx=${num_ctx})"
     echo "Hiperparams  : epochs=${epochs}, batch_size=${batch_size}, grad_accum=${grad_accum}, lr=${lr_val}, max_seq_len=${max_seq_len}"
@@ -466,8 +602,33 @@ PY
     exit 0
   fi
 
-  local resp
-  resp="$(runpod_graphql "$payload")"
+  local resp=""
+  local selected_gpu=""
+  local candidate_gpu=""
+  local err_file
+  err_file="$(mktemp -t runpod-err.XXXXXX)"
+  for candidate_gpu in "${gpu_candidates[@]}"; do
+    payload="$(build_deploy_payload "$candidate_gpu")"
+    if resp="$(runpod_graphql "$payload" 2>"$err_file")"; then
+      selected_gpu="$candidate_gpu"
+      break
+    fi
+    if grep -q "SUPPLY_CONSTRAINT" "$err_file"; then
+      echo "[aviso] Sem estoque para '${candidate_gpu}' (cloud=${effective_cloud_type}), tentando proxima GPU..." >&2
+      continue
+    fi
+    cat "$err_file" >&2
+    rm -f "$err_file"
+    exit 1
+  done
+  rm -f "$err_file"
+
+  if [ -z "$selected_gpu" ] || [ -z "$resp" ]; then
+    echo "Erro: nenhuma das GPUs candidatas (${gpu_candidates[*]}) possui estoque agora em cloud=${effective_cloud_type}." >&2
+    echo "Dica: tente '--cloud-type ALL' ou rode './runpod_deploy.sh list-gpus'." >&2
+    exit 1
+  fi
+  echo "GPU alocada: ${selected_gpu} (cloud=${effective_cloud_type})"
   local pod_id
   pod_id="$(RESP_JSON="$resp" python3 - <<'PY'
 import json, os, sys
@@ -500,8 +661,8 @@ EOF
     if [ "$auto_start" = true ]; then
       local key_args=()
       [ -n "$ssh_key" ] && key_args=(--ssh-key "$ssh_key")
-      cmd_sync --ssh-host "$ssh_host" --ssh-port "$ssh_port" "${key_args[@]}"
-      cmd_start_remote --ssh-host "$ssh_host" --ssh-port "$ssh_port" "${key_args[@]}"
+      cmd_sync --ssh-host "$ssh_host" --ssh-port "$ssh_port" ${key_args[@]+"${key_args[@]}"}
+      cmd_start_remote --ssh-host "$ssh_host" --ssh-port "$ssh_port" ${key_args[@]+"${key_args[@]}"}
     fi
   fi
 }
@@ -604,6 +765,7 @@ cmd_sync() {
     "04_finetune_qlora.py"
     "05_export_vllm_ollama.py"
     "06_eval_metrics.py"
+    "training_metrics.py"
     "run_metrics.sh"
     "scripts/load_model_env.sh"
     "requirements-data.txt"
@@ -621,9 +783,9 @@ cmd_sync() {
   fi
 
   echo "Sincronizando scripts e datasets para root@${TARGET_SSH_HOST}:${TARGET_SSH_PORT}:/workspace/llm-finetune-kit ..."
-  tar -C "$SCRIPT_DIR" --exclude='.git' --exclude='.env' --exclude='outputs' --exclude='.venv' --exclude='__pycache__' -czf - "${include_paths[@]}" \
+  COPYFILE_DISABLE=1 tar --no-xattrs -C "$SCRIPT_DIR" --exclude='.git' --exclude='.env' --exclude='outputs' --exclude='.venv' --exclude='__pycache__' --exclude='._*' -czf - "${include_paths[@]}" \
     | ssh "${SSH_OPTS[@]}" -p "$TARGET_SSH_PORT" "root@${TARGET_SSH_HOST}" \
-      "mkdir -p /workspace/llm-finetune-kit/scripts /workspace/llm-finetune-kit/docker /workspace/outputs /workspace/logs /workspace/.cache/huggingface && tar -xzf - -C /workspace/llm-finetune-kit && chmod +x /workspace/llm-finetune-kit/docker/entrypoint.sh /workspace/llm-finetune-kit/run_metrics.sh /workspace/llm-finetune-kit/scripts/load_model_env.sh"
+      "mkdir -p /workspace/llm-finetune-kit/scripts /workspace/llm-finetune-kit/docker /workspace/outputs /workspace/logs /workspace/.cache/huggingface && rm -f /workspace/llm-finetune-kit/data/._*.jsonl /workspace/llm-finetune-kit/data/processed/._*.jsonl && tar --no-same-owner --no-same-permissions --warning=no-unknown-keyword -xzf - -C /workspace/llm-finetune-kit && chmod +x /workspace/llm-finetune-kit/docker/entrypoint.sh /workspace/llm-finetune-kit/run_metrics.sh /workspace/llm-finetune-kit/scripts/load_model_env.sh"
   echo "Sync concluido!"
 }
 
@@ -654,6 +816,11 @@ EPOCHS="${EPOCHS:-3}"
 BATCH_SIZE="${BATCH_SIZE:-2}"
 GRAD_ACCUM="${GRAD_ACCUM:-4}"
 LR="${LR:-1.5e-4}"
+STORAGE_SUBDIR="${RUNPOD_STORAGE_SUBDIR:-finetune-artifacts}"
+RUN_ROOT="/workspace/${STORAGE_SUBDIR}/${MODEL_NAME}"
+
+mkdir -p "${RUN_ROOT}/lora" "${RUN_ROOT}/merged" "${RUN_ROOT}/logs" "${RUN_ROOT}/dataset"
+echo "[storage] Artefatos persistentes em: ${RUN_ROOT}"
 
 APP_DIR="/workspace/llm-finetune-kit"
 if [ ! -f "${APP_DIR}/04_finetune_qlora.py" ] && [ -f "/app/04_finetune_qlora.py" ]; then
@@ -665,7 +832,16 @@ echo "[1/5] Verificando dependencias Python e llama.cpp..."
 if ! command -v tmux >/dev/null 2>&1 || ! command -v cmake >/dev/null 2>&1; then
   apt-get update && apt-get install -y --no-install-recommends git cmake build-essential curl tmux libcurl4-openssl-dev ca-certificates
 fi
+# Remove torchvision/torchaudio (nao usados por LLMs de texto/codigo e evitam 'operator torchvision::nms does not exist')
+pip uninstall -y torchvision torchaudio 2>/dev/null || true
 pip install --no-cache-dir -r requirements-train.txt
+
+if ! python3 -c "import torch, transformers, peft, trl; from peft import LoraConfig; from trl import SFTTrainer; assert torch.cuda.is_available(), 'CUDA indisponivel'; print('ML stack OK:', torch.__version__, transformers.__version__, peft.__version__, trl.__version__)"; then
+  echo "[1/5] Reparando torch==2.4.0 CUDA 12.4..."
+  pip uninstall -y torchvision torchaudio 2>/dev/null || true
+  pip install --no-cache-dir --force-reinstall --no-deps torch==2.4.0 --index-url https://download.pytorch.org/whl/cu124
+  python3 -c "import torch, transformers, peft, trl; from peft import LoraConfig; from trl import SFTTrainer; assert torch.cuda.is_available(), 'CUDA indisponivel'; print('ML stack OK:', torch.__version__, transformers.__version__, peft.__version__, trl.__version__)"
+fi
 
 if [ ! -x "${LLAMA_CPP_DIR}/build/bin/llama-quantize" ]; then
   echo "[1/5] Compilando llama-quantize (CPU) em ${LLAMA_CPP_DIR}..."
@@ -678,9 +854,6 @@ if [ ! -x "${LLAMA_CPP_DIR}/build/bin/llama-quantize" ]; then
     -DLLAMA_CURL=OFF \
     -DBUILD_SHARED_LIBS=OFF
   cmake --build "${LLAMA_CPP_DIR}/build" --config Release --target llama-quantize -j"$(nproc)"
-  if [ -f "${LLAMA_CPP_DIR}/requirements/requirements-convert_hf_to_gguf.txt" ]; then
-    pip install --no-cache-dir -r "${LLAMA_CPP_DIR}/requirements/requirements-convert_hf_to_gguf.txt"
-  fi
 fi
 
 echo "[2/5] Validando dataset..."
@@ -696,10 +869,13 @@ if [ ! -f "$TRAIN_FILE" ]; then
     --out-dir /workspace/llm-finetune-kit/data/processed \
     --max-tokens "$MAX_SEQ_LEN"
 fi
+cp -f "$TRAIN_FILE" "${RUN_ROOT}/dataset/" 2>/dev/null || true
+cp -f "$VAL_FILE" "${RUN_ROOT}/dataset/" 2>/dev/null || true
+cp -f /workspace/llm-finetune-kit/data/processed/dataset_report.json "${RUN_ROOT}/dataset/" 2>/dev/null || true
 
 echo "[3/5] Iniciando fine-tuning QLoRA (${BASE_MODEL})..."
-ADAPTER_DIR="/workspace/outputs/lora-${MODEL_NAME}"
-MERGED_DIR="/workspace/outputs/merged-${MODEL_NAME}"
+ADAPTER_DIR="${RUN_ROOT}/lora"
+MERGED_DIR="${RUN_ROOT}/merged"
 python3 04_finetune_qlora.py \
   --base-model "$BASE_MODEL" \
   --train-file "$TRAIN_FILE" \
@@ -710,6 +886,7 @@ python3 04_finetune_qlora.py \
   --grad-accum "$GRAD_ACCUM" \
   --lr "$LR" \
   --max-seq-len "$MAX_SEQ_LEN" \
+  --metrics-txt "${RUN_ROOT}/logs/training_metrics.txt" \
   --resume-from-checkpoint auto
 
 echo "[4/5] Merge CPU + conversao GGUF (${QUANT_TYPE})..."
@@ -727,13 +904,18 @@ python3 05_export_vllm_ollama.py \
   --export-gguf \
   --quant "$QUANT_TYPE" \
   --llama-cpp-dir "$LLAMA_CPP_DIR" \
+  --work-dir auto \
+  --cleanup-merged \
   --cleanup-f16 \
-  "${EXTRA_EXPORT[@]}"
+  ${EXTRA_EXPORT[@]+"${EXTRA_EXPORT[@]}"}
 
 QUANT_LOWER="$(echo "$QUANT_TYPE" | tr '[:upper:]' '[:lower:]')"
 GGUF_OUT="${MERGED_DIR}/${MODEL_NAME}-${QUANT_LOWER}.gguf"
 echo "[5/5] PIPELINE_CONCLUIDO"
 ls -lh "$GGUF_OUT" "${MERGED_DIR}/Modelfile"
+if [ -f "${RUN_ROOT}/logs/training_metrics.txt" ]; then
+  ls -lh "${RUN_ROOT}/logs/training_metrics.txt"
+fi
 INNER
 chmod +x /workspace/run_pipeline.sh
 
@@ -741,9 +923,115 @@ if ! command -v tmux >/dev/null 2>&1; then
   apt-get update && apt-get install -y --no-install-recommends tmux
 fi
 
+STORAGE_SUBDIR="${RUNPOD_STORAGE_SUBDIR:-finetune-artifacts}"
+MODEL_NAME_EFF="${MODEL_NAME:-${NEW_MODEL_NAME:-qa-arch-coder}}"
+RUN_ROOT="/workspace/${STORAGE_SUBDIR}/${MODEL_NAME_EFF}"
+mkdir -p "${RUN_ROOT}/logs" /workspace/logs
+touch "${RUN_ROOT}/logs/finetune.log"
+ln -sfn "${RUN_ROOT}/logs/finetune.log" /workspace/logs/finetune.log
+
 tmux kill-session -t finetune 2>/dev/null || true
-tmux new-session -d -s finetune "bash /workspace/run_pipeline.sh 2>&1 | tee -a /workspace/logs/finetune.log"
-echo "Sessao tmux 'finetune' iniciada. Log: /workspace/logs/finetune.log"
+tmux new-session -d -s finetune "bash /workspace/run_pipeline.sh 2>&1 | tee -a '${RUN_ROOT}/logs/finetune.log'"
+echo "Sessao tmux 'finetune' iniciada. Log persistente: ${RUN_ROOT}/logs/finetune.log"
+REMOTE
+
+  echo "Para acompanhar os logs:"
+  if [ -n "$TARGET_POD_ID" ]; then
+    echo "  $0 logs --pod-id ${TARGET_POD_ID}"
+  else
+    echo "  $0 logs --ssh-host ${TARGET_SSH_HOST} --ssh-port ${TARGET_SSH_PORT}"
+  fi
+}
+
+cmd_export_remote() {
+  parse_target_args "$@"
+  build_ssh_opts "$TARGET_SSH_KEY"
+
+  echo "Criando e disparando /workspace/run_export_only.sh em sessao tmux 'finetune'..."
+  ssh "${SSH_OPTS[@]}" -p "$TARGET_SSH_PORT" "root@${TARGET_SSH_HOST}" 'bash -s' <<'REMOTE'
+set -euo pipefail
+mkdir -p /workspace/logs /workspace/outputs /workspace/.cache/huggingface
+
+cat > /workspace/run_export_only.sh <<'INNER'
+#!/usr/bin/env bash
+set -euo pipefail
+
+export HF_HOME="${HF_HOME:-/workspace/.cache/huggingface}"
+export LLAMA_CPP_DIR="${LLAMA_CPP_DIR:-/opt/llama.cpp}"
+export PYTHONUNBUFFERED=1
+
+BASE_MODEL="${BASE_MODEL:-Qwen/Qwen2.5-Coder-14B-Instruct}"
+MODEL_NAME="${MODEL_NAME:-${NEW_MODEL_NAME:-qa-arch-coder}}"
+QUANT_TYPE="${QUANT_TYPE:-Q4_K_M}"
+NUM_CTX="${NUM_CTX:-32768}"
+STORAGE_SUBDIR="${RUNPOD_STORAGE_SUBDIR:-finetune-artifacts}"
+RUN_ROOT="/workspace/${STORAGE_SUBDIR}/${MODEL_NAME}"
+ADAPTER_DIR="${RUN_ROOT}/lora"
+MERGED_DIR="${RUN_ROOT}/merged"
+
+APP_DIR="/workspace/llm-finetune-kit"
+if [ ! -f "${APP_DIR}/05_export_vllm_ollama.py" ] && [ -f "/app/05_export_vllm_ollama.py" ]; then
+  APP_DIR="/app"
+fi
+cd "$APP_DIR"
+
+if [ ! -f "${ADAPTER_DIR}/adapter_config.json" ]; then
+  echo "Erro: adaptador LoRA nao encontrado em ${ADAPTER_DIR}/adapter_config.json." >&2
+  echo "Verifique se o treino foi concluido antes de rodar export-remote." >&2
+  exit 1
+fi
+
+mkdir -p "$MERGED_DIR" "${RUN_ROOT}/logs"
+echo "Limpando artefatos parciais anteriores em ${MERGED_DIR}..."
+rm -f "${MERGED_DIR}"/*.safetensors "${MERGED_DIR}"/*.bin "${MERGED_DIR}/model.safetensors.index.json" "${MERGED_DIR}"/*-f16.gguf
+
+echo "Espaco em disco disponivel:"
+df -h /workspace /tmp || true
+
+echo "[4/5] Merge CPU + conversao GGUF (${QUANT_TYPE}) com staging automatico..."
+EXTRA_EXPORT=()
+if [ -n "${HF_UPLOAD_REPO:-}" ]; then
+  EXTRA_EXPORT+=(--push-to-hub "$HF_UPLOAD_REPO")
+fi
+python3 05_export_vllm_ollama.py \
+  --base-model "$BASE_MODEL" \
+  --adapter-dir "$ADAPTER_DIR" \
+  --merged-dir "$MERGED_DIR" \
+  --model-name "$MODEL_NAME" \
+  --num-ctx "$NUM_CTX" \
+  --merge-device cpu \
+  --export-gguf \
+  --quant "$QUANT_TYPE" \
+  --llama-cpp-dir "$LLAMA_CPP_DIR" \
+  --work-dir auto \
+  --cleanup-merged \
+  --cleanup-f16 \
+  ${EXTRA_EXPORT[@]+"${EXTRA_EXPORT[@]}"}
+
+QUANT_LOWER="$(echo "$QUANT_TYPE" | tr '[:upper:]' '[:lower:]')"
+GGUF_OUT="${MERGED_DIR}/${MODEL_NAME}-${QUANT_LOWER}.gguf"
+echo "[5/5] PIPELINE_CONCLUIDO"
+ls -lh "$GGUF_OUT" "${MERGED_DIR}/Modelfile"
+if [ -f "${RUN_ROOT}/logs/training_metrics.txt" ]; then
+  ls -lh "${RUN_ROOT}/logs/training_metrics.txt"
+fi
+INNER
+chmod +x /workspace/run_export_only.sh
+
+if ! command -v tmux >/dev/null 2>&1; then
+  apt-get update && apt-get install -y --no-install-recommends tmux
+fi
+
+STORAGE_SUBDIR="${RUNPOD_STORAGE_SUBDIR:-finetune-artifacts}"
+MODEL_NAME_EFF="${MODEL_NAME:-${NEW_MODEL_NAME:-qa-arch-coder}}"
+RUN_ROOT="/workspace/${STORAGE_SUBDIR}/${MODEL_NAME_EFF}"
+mkdir -p "${RUN_ROOT}/logs" /workspace/logs
+touch "${RUN_ROOT}/logs/finetune.log"
+ln -sfn "${RUN_ROOT}/logs/finetune.log" /workspace/logs/finetune.log
+
+tmux kill-session -t finetune 2>/dev/null || true
+tmux new-session -d -s finetune "bash /workspace/run_export_only.sh 2>&1 | tee -a '${RUN_ROOT}/logs/finetune.log'"
+echo "Sessao tmux 'finetune' iniciada (somente exportacao GGUF). Log persistente: ${RUN_ROOT}/logs/finetune.log"
 REMOTE
 
   echo "Para acompanhar os logs:"
@@ -776,25 +1064,34 @@ cmd_download() {
     esac
   done
 
-  parse_target_args "${pass_args[@]}"
+  parse_target_args ${pass_args[@]+"${pass_args[@]}"}
   build_ssh_opts "$TARGET_SSH_KEY"
   mkdir -p "$dest"
 
   local quant_lower
   quant_lower="$(echo "$quant_type" | tr '[:upper:]' '[:lower:]')"
-  local remote_dir="/workspace/outputs/merged-${model_name}"
+  local storage_subdir="${RUNPOD_STORAGE_SUBDIR:-finetune-artifacts}"
+  local persistent_dir="/workspace/${storage_subdir}/${model_name}/merged"
+  local legacy_dir="/workspace/outputs/merged-${model_name}"
+  local remote_dir="$persistent_dir"
   local remote_gguf="${remote_dir}/${model_name}-${quant_lower}.gguf"
   local remote_mf="${remote_dir}/Modelfile"
 
   if ! ssh "${SSH_OPTS[@]}" -p "$TARGET_SSH_PORT" "root@${TARGET_SSH_HOST}" "test -f '${remote_gguf}'"; then
-    echo "Arquivo ainda nao encontrado no Pod: ${remote_gguf}" >&2
-    echo "O treino/exportacao pode estar em andamento. Verifique com:" >&2
-    if [ -n "$TARGET_POD_ID" ]; then
-      echo "  $0 logs --pod-id ${TARGET_POD_ID}" >&2
+    if ssh "${SSH_OPTS[@]}" -p "$TARGET_SSH_PORT" "root@${TARGET_SSH_HOST}" "test -f '${legacy_dir}/${model_name}-${quant_lower}.gguf'"; then
+      remote_dir="$legacy_dir"
+      remote_gguf="${remote_dir}/${model_name}-${quant_lower}.gguf"
+      remote_mf="${remote_dir}/Modelfile"
     else
-      echo "  $0 logs --ssh-host ${TARGET_SSH_HOST} --ssh-port ${TARGET_SSH_PORT}" >&2
+      echo "Arquivo ainda nao encontrado no Pod: ${persistent_dir}/${model_name}-${quant_lower}.gguf (nem em ${legacy_dir})" >&2
+      echo "O treino/exportacao pode estar em andamento. Verifique com:" >&2
+      if [ -n "$TARGET_POD_ID" ]; then
+        echo "  $0 logs --pod-id ${TARGET_POD_ID}" >&2
+      else
+        echo "  $0 logs --ssh-host ${TARGET_SSH_HOST} --ssh-port ${TARGET_SSH_PORT}" >&2
+      fi
+      exit 1
     fi
-    exit 1
   fi
 
   echo "Baixando ${remote_gguf} e Modelfile para ${dest}/ ..."
@@ -808,6 +1105,14 @@ cmd_download() {
       "root@${TARGET_SSH_HOST}:${remote_gguf}" \
       "root@${TARGET_SSH_HOST}:${remote_mf}" \
       "${dest}/"
+  fi
+
+  local remote_metrics="/workspace/${storage_subdir}/${model_name}/logs/training_metrics.txt"
+  if ssh "${SSH_OPTS[@]}" -p "$TARGET_SSH_PORT" "root@${TARGET_SSH_HOST}" "test -f '${remote_metrics}'"; then
+    echo "Baixando relatorio de metricas (${remote_metrics}) para ${dest}/training_metrics.txt ..."
+    scp "${SSH_OPTS[@]}" -P "$TARGET_SSH_PORT" \
+      "root@${TARGET_SSH_HOST}:${remote_metrics}" \
+      "${dest}/training_metrics.txt" || true
   fi
 
   echo ""
@@ -868,10 +1173,12 @@ shift
 
 case "$SUBCMD" in
   list-gpus) cmd_list_gpus "$@" ;;
+  list-volumes) cmd_list_volumes "$@" ;;
   deploy) cmd_deploy "$@" ;;
   status) cmd_status "$@" ;;
   sync) cmd_sync "$@" ;;
   start-remote) cmd_start_remote "$@" ;;
+  export-remote) cmd_export_remote "$@" ;;
   logs) cmd_logs "$@" ;;
   download) cmd_download "$@" ;;
   stop) cmd_power stop "$@" ;;

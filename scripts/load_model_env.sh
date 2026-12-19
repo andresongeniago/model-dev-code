@@ -18,6 +18,10 @@ load_project_env() {
   local _prev_HF_UPLOAD_REPO="${HF_UPLOAD_REPO-}"
   local _prev_RUNPOD_POD_NAME="${RUNPOD_POD_NAME-}"
   local _prev_RUNPOD_GPU_TYPE="${RUNPOD_GPU_TYPE-}"
+  local _prev_RUNPOD_NETWORK_VOLUME_ID="${RUNPOD_NETWORK_VOLUME_ID-}"
+  local _prev_RUNPOD_NETWORK_VOLUME_NAME="${RUNPOD_NETWORK_VOLUME_NAME-}"
+  local _prev_RUNPOD_DATA_CENTER_ID="${RUNPOD_DATA_CENTER_ID-}"
+  local _prev_RUNPOD_STORAGE_SUBDIR="${RUNPOD_STORAGE_SUBDIR-}"
   local _prev_BASE_MODEL="${BASE_MODEL-}"
 
   if [ -f "${root_dir}/.env" ]; then
@@ -40,6 +44,10 @@ load_project_env() {
   [ -n "$_prev_HF_UPLOAD_REPO" ] && HF_UPLOAD_REPO="$_prev_HF_UPLOAD_REPO"
   [ -n "$_prev_RUNPOD_POD_NAME" ] && RUNPOD_POD_NAME="$_prev_RUNPOD_POD_NAME"
   [ -n "$_prev_RUNPOD_GPU_TYPE" ] && RUNPOD_GPU_TYPE="$_prev_RUNPOD_GPU_TYPE"
+  [ -n "$_prev_RUNPOD_NETWORK_VOLUME_ID" ] && RUNPOD_NETWORK_VOLUME_ID="$_prev_RUNPOD_NETWORK_VOLUME_ID"
+  [ -n "$_prev_RUNPOD_NETWORK_VOLUME_NAME" ] && RUNPOD_NETWORK_VOLUME_NAME="$_prev_RUNPOD_NETWORK_VOLUME_NAME"
+  [ -n "$_prev_RUNPOD_DATA_CENTER_ID" ] && RUNPOD_DATA_CENTER_ID="$_prev_RUNPOD_DATA_CENTER_ID"
+  [ -n "$_prev_RUNPOD_STORAGE_SUBDIR" ] && RUNPOD_STORAGE_SUBDIR="$_prev_RUNPOD_STORAGE_SUBDIR"
   [ -n "$_prev_BASE_MODEL" ] && BASE_MODEL="$_prev_BASE_MODEL"
   return 0
 }

@@ -38,12 +38,11 @@ RUN git clone --depth 1 https://github.com/ggml-org/llama.cpp.git /opt/llama.cpp
 
 WORKDIR /app
 
-# Instala dependencias preservando o PyTorch CUDA ja instalado na imagem RunPod
+# Remove torchvision/torchaudio (nao usados por LLMs de texto/codigo) e instala deps preservando PyTorch CUDA
+# (nao instala requirements-convert_hf_to_gguf.txt para evitar sobrescrever torch/numpy/transformers)
 COPY requirements-data.txt requirements-train.txt ./
-RUN pip install --no-cache-dir -r requirements-train.txt \
-    && if [ -f /opt/llama.cpp/requirements/requirements-convert_hf_to_gguf.txt ]; then \
-        pip install --no-cache-dir -r /opt/llama.cpp/requirements/requirements-convert_hf_to_gguf.txt; \
-    fi
+RUN pip uninstall -y torchvision torchaudio 2>/dev/null || true \
+    && pip install --no-cache-dir -r requirements-train.txt
 
 # Copia scripts do kit, metricas, helpers, Modelfile, sample e entrypoint
 COPY 01_extract_github_dataset.py \
@@ -52,6 +51,7 @@ COPY 01_extract_github_dataset.py \
      04_finetune_qlora.py \
      05_export_vllm_ollama.py \
      06_eval_metrics.py \
+     training_metrics.py \
      run_metrics.sh \
      Modelfile \
      ./

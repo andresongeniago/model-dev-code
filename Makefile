@@ -10,7 +10,7 @@ GGUF_PATH ?= outputs/merged-$(MODEL_NAME)/$(MODEL_NAME)-q4_k_m.gguf
         runpod-list-gpus runpod-deploy-9am runpod-deploy-dryrun \
         runpod-status runpod-download runpod-terminate \
         deploy-14b-m2pro deploy-32b-m6pro wizard-14b-m2pro wizard-32b-m6pro \
-        check-ready metrics-dataset metrics-eval metrics-sweep metrics-compare \
+        check-ready metrics-dataset metrics-eval metrics-sweep metrics-compare metrics-train-report \
         mac-import-ollama mac-test-agent
 
 help: ## Lista os comandos disponiveis
@@ -93,6 +93,9 @@ metrics-sweep: ## Executa sweep de temperaturas/modelos e compara resultados
 
 metrics-compare: ## Compara runs existentes e abre dashboard HTML
 	./run_metrics.sh compare --open
+
+metrics-train-report: ## Gera training_metrics.txt a partir de STATE_FILE=trainer_state.json
+	./run_metrics.sh train-report --state-file "$(STATE_FILE)" $(if $(OUT_TXT),--out-txt "$(OUT_TXT)",)
 
 mac-import-ollama: ## Importa GGUF local para o Ollama nativo (Metal) no Mac M2 Pro
 	./scripts/setup_mac_ollama.sh --gguf "$(GGUF_PATH)" --model-name "$(MODEL_NAME)"
