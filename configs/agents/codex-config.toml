@@ -1,0 +1,8 @@
+# Copie este trecho para ~/.codex/config.toml
+model = "qa-arch-coder"
+model_provider = "ollama"
+
+[model_providers.ollama]
+name = "Ollama Local (Mac M2 Pro Metal)"
+base_url = "http://localhost:11434/v1"
+wire_api = "chat"

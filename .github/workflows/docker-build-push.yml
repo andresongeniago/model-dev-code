@@ -1,0 +1,136 @@
+name: Build and Push Public Docker Images
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Dockerfile"
+      - "docker/**"
+      - "requirements*.txt"
+      - "0*.py"
+      - "run_metrics.sh"
+      - "scripts/load_model_env.sh"
+      - "Modelfile"
+      - ".github/workflows/docker-build-push.yml"
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Imagem para construir e publicar"
+        required: true
+        default: "train"
+        type: choice
+        options:
+          - train
+          - data
+          - serve
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve target settings and lowercase image name
+        id: cfg
+        run: |
+          TARGET="${{ github.event.inputs.target || 'train' }}"
+          REPO_LOWER="$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')"
+          REPO_NAME="$(echo '${{ github.event.repository.name }}' | tr '[:upper:]' '[:lower:]')"
+          echo "repo_lower=${REPO_LOWER}" >> "$GITHUB_OUTPUT"
+          echo "repo_name=${REPO_NAME}" >> "$GITHUB_OUTPUT"
+          case "$TARGET" in
+            train)
+              echo "dockerfile=Dockerfile" >> "$GITHUB_OUTPUT"
+              echo "platforms=linux/amd64" >> "$GITHUB_OUTPUT"
+              echo "suffix=" >> "$GITHUB_OUTPUT"
+              ;;
+            data)
+              echo "dockerfile=docker/Dockerfile.data" >> "$GITHUB_OUTPUT"
+              echo "platforms=linux/amd64,linux/arm64" >> "$GITHUB_OUTPUT"
+              echo "suffix=-data" >> "$GITHUB_OUTPUT"
+              ;;
+            serve)
+              echo "dockerfile=docker/Dockerfile.serve" >> "$GITHUB_OUTPUT"
+              echo "platforms=linux/amd64" >> "$GITHUB_OUTPUT"
+              echo "suffix=-serve" >> "$GITHUB_OUTPUT"
+              ;;
+          esac
+
+      - name: Check optional Docker Hub secrets
+        id: dhub
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [ -n "${DOCKERHUB_USERNAME}" ] && [ -n "${DOCKERHUB_TOKEN}" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "username_lower=$(echo "${DOCKERHUB_USERNAME}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup QEMU (for multi-arch data image)
+        uses: docker/setup-qemu-action@v3
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR (public when linked to public repo)
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Login to Docker Hub (optional public mirror)
+        if: steps.dhub.outputs.enabled == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Docker metadata (GHCR + optional Docker Hub)
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: |
+            ${{ env.REGISTRY }}/${{ steps.cfg.outputs.repo_lower }}${{ steps.cfg.outputs.suffix }}
+            ${{ steps.dhub.outputs.enabled == 'true' && format('docker.io/{0}/{1}{2}', steps.dhub.outputs.username_lower, steps.cfg.outputs.repo_name, steps.cfg.outputs.suffix) || '' }}
+          tags: |
+            type=raw,value=latest
+            type=sha,prefix=sha-
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.licenses=Apache-2.0
+            org.opencontainers.image.description=Public QLoRA fine-tuning and GGUF export kit for Qwen2.5-Coder
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ steps.cfg.outputs.dockerfile }}
+          platforms: ${{ steps.cfg.outputs.platforms }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Print public deploy instructions
+        run: |
+          PUBLIC_IMG="${{ env.REGISTRY }}/${{ steps.cfg.outputs.repo_lower }}${{ steps.cfg.outputs.suffix }}:latest"
+          echo "=== Public Image Published ==="
+          echo "GHCR   : ${PUBLIC_IMG}"
+          if [ "${{ steps.dhub.outputs.enabled }}" = "true" ]; then
+            echo "Hub    : docker.io/${{ steps.dhub.outputs.username_lower }}/${{ steps.cfg.outputs.repo_name }}${{ steps.cfg.outputs.suffix }}:latest"
+          fi
+          echo "RunPod : ./deploy_runpod_14b_m2pro.sh --mode image --image ${PUBLIC_IMG} --auto-start"
+          echo "Nota   : Em GitHub Packages, se o repo for publico, confirme Visibility = Public."

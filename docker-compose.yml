@@ -1,0 +1,73 @@
+services:
+  data-pipeline:
+    profiles: ["data"]
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.data
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - ./data:/app/data
+    command:
+      - python3
+      - 03_validate_and_split_dataset.py
+      - --inputs
+      - data/dataset_sample.jsonl
+      - data/github_raw.jsonl
+      - data/claude_synthetic.jsonl
+      - --out-dir
+      - data/processed
+
+  trainer:
+    profiles: ["train"]
+    platform: linux/amd64
+    build:
+      context: .
+      dockerfile: Dockerfile
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      RUN_MODE: ${RUN_MODE:-idle}
+      BASE_MODEL: ${BASE_MODEL:-Qwen/Qwen2.5-Coder-14B-Instruct}
+      MODEL_NAME: ${NEW_MODEL_NAME:-qa-arch-coder}
+      QUANT_TYPE: ${QUANT_TYPE:-Q4_K_M}
+      NUM_CTX: ${NUM_CTX:-32768}
+      MAX_SEQ_LEN: ${MAX_SEQ_LEN:-4096}
+    volumes:
+      - ./data:/workspace/data
+      - ./outputs:/workspace/outputs
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+  vllm-server:
+    profiles: ["serve"]
+    platform: linux/amd64
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.serve
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      MODEL_DIR: /workspace/outputs/merged-${NEW_MODEL_NAME:-qa-arch-coder}
+      MODEL_NAME: ${NEW_MODEL_NAME:-qa-arch-coder}
+      MAX_MODEL_LEN: ${NUM_CTX:-32768}
+      VLLM_API_KEY: ${VLLM_API_KEY:-change-me-internal-key}
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./outputs:/workspace/outputs
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]

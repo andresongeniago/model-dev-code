@@ -1,0 +1,19 @@
+# syntax=docker/dockerfile:1
+# Imagem leve multi-arch (arm64/amd64) para coleta, geracao sintetica e validacao (Etapas 01-03).
+FROM python:3.11-slim
+
+ENV PYTHONUNBUFFERED=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+WORKDIR /app
+
+COPY requirements-data.txt ./
+RUN pip install --no-cache-dir -r requirements-data.txt
+
+COPY 01_extract_github_dataset.py \
+     02_generate_claude_dataset.py \
+     03_validate_and_split_dataset.py \
+     ./
+COPY data/dataset_sample.jsonl ./data/dataset_sample.jsonl
+
+CMD ["python3", "03_validate_and_split_dataset.py", "--help"]

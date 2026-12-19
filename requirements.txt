@@ -1,0 +1,6 @@
+# Instalacao completa para VM Linux CUDA / bare-metal venv
+-r requirements-train.txt
+torch>=2.4.0
+
+# Opcional para servir o modelo fundido na VM via API OpenAI-compatible:
+# pip install vllm

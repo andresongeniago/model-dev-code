@@ -1,0 +1,40 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "ollama": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Ollama Local (Apple Silicon Metal)",
+      "options": {
+        "baseURL": "http://localhost:11434/v1",
+        "apiKey": "ollama"
+      },
+      "models": {
+        "qa-arch-coder-14b": {
+          "name": "QA & Arch Coder 14B (MacBook M2 Pro)",
+          "tools": true,
+          "limit": {
+            "context": 32768,
+            "output": 8192
+          }
+        },
+        "qa-arch-coder-32b": {
+          "name": "QA & Arch Coder 32B (Mac mini M6 Pro)",
+          "tools": true,
+          "limit": {
+            "context": 32768,
+            "output": 8192
+          }
+        },
+        "qa-arch-coder": {
+          "name": "QA & Arch Coder (Alias Padrao)",
+          "tools": true,
+          "limit": {
+            "context": 32768,
+            "output": 8192
+          }
+        }
+      }
+    }
+  },
+  "model": "ollama/qa-arch-coder-14b"
+}

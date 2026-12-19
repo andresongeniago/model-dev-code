@@ -1,0 +1,14 @@
+.env
+.runpod_state_*.env
+outputs/
+*.gguf
+*.safetensors
+*.bin
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.DS_Store
+data/processed/
+data/github_raw.jsonl
+data/claude_synthetic.jsonl
